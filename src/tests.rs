@@ -306,8 +306,8 @@ fn custom_viewing_geometry_matches_pinned_cpp_reference() -> Result<(), Error> {
     ] {
         assert_eq!(
             [
-                spatial_filter(ppd)?.len() / 2,
-                feature_filter(ppd)?.len() / 2
+                spatial_filter(ppd, &mut [[0.0; 4]; super::MAX_FILTER_TAPS]).len() / 2,
+                feature_filter(ppd, &mut [[0.0; 3]; super::MAX_FILTER_TAPS]).len() / 2
             ],
             radii
         );
@@ -409,6 +409,81 @@ fn magma_rounds_and_clamps_errors() {
         map.to_magma_rgba8(),
         colors.map(|[r, g, b]| [r, g, b, 255]).concat()
     );
+}
+
+#[test]
+fn alpha_only_and_sparse_changes_at_both_viewing_limits() -> Result<(), Error> {
+    let (width, height) = (131, 3);
+    let reference = [12, 190, 44, 0].repeat(width * height);
+    let alpha_only = [12, 190, 44, 255].repeat(width * height);
+    let mut changed = alpha_only.clone();
+    changed[0] = 244;
+    for pixels_per_degree in [super::MIN_PPD, super::MAX_PPD] {
+        let options = CompareOptions {
+            pixels_per_degree,
+            workers: Some(3),
+        };
+        let compare = |a, b| compare_rgba8_with(width, height, a, b, options);
+        let identity = compare(&reference, &alpha_only)?;
+        assert!(identity.pixels.iter().all(|&value| value.to_bits() == 0));
+        let sparse = compare(&reference, &changed)?;
+        assert_eq!(sparse, compare(&changed, &reference)?);
+        assert!(
+            sparse
+                .pixels
+                .iter()
+                .all(|value| (0.0..=1.0).contains(value))
+        );
+        assert!(sparse.pixels[0] > 0.05);
+    }
+    Ok(())
+}
+
+#[test]
+fn magma_distinguishes_the_first_half_step_from_just_below_it() {
+    let half_step = 0.5_f32 / 255.0;
+    let map = ErrorMap {
+        width: 2,
+        height: 1,
+        pixels: vec![half_step.next_down(), half_step],
+    };
+    assert_eq!(
+        map.to_magma_rgb8(),
+        [crate::magma::MAGMA[0], crate::magma::MAGMA[1]].concat()
+    );
+}
+
+#[test]
+fn tiled_vertical_filter_preserves_clamping_and_tap_order() {
+    let (width, height) = (259, 3);
+    let input: Vec<f32> = (0_u16..777).map(|n| f32::from(n % 23) / 21.0).collect();
+    let weights = [0.34, -0.02, 0.11, 0.81, -0.15, 0.06, 0.43];
+    for (y, expected_source_rows) in [
+        [0, 0, 0, 0, 1, 2, 2],
+        [0, 0, 0, 1, 2, 2, 2],
+        [0, 0, 1, 2, 2, 2, 2],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut output = vec![0.0; width];
+        crate::convolve_vertical(
+            &input,
+            height,
+            y,
+            &mut output,
+            &weights,
+            |value, pixel, weight| value[0][0] += pixel * weight,
+            |dst, value| *dst = value[0][0],
+        );
+        for (x, actual) in output.into_iter().enumerate() {
+            let mut expected = 0.0;
+            for (row, weight) in expected_source_rows.into_iter().zip(weights) {
+                expected += input[row * width + x] * weight;
+            }
+            assert_eq!(actual.to_bits(), expected.to_bits(), "row {y}, pixel {x}");
+        }
+    }
 }
 
 proptest! {

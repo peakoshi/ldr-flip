@@ -20,6 +20,7 @@ mod magma;
 mod map;
 
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 
 pub use map::{ErrorMap, Summary};
 
@@ -32,6 +33,8 @@ pub const MAX_IMAGE_PIXELS: usize = 4096 * 2160;
 const DEFAULT_PPD: f32 = 0.7_f32 * (3840.0 / 0.7) * (PI / 180.0);
 const MIN_PPD: f32 = 2.0;
 const MAX_PPD: f32 = 512.0;
+// The wider of the two kernels has radius 70 at MAX_PPD.
+const MAX_FILTER_TAPS: usize = 141;
 const MAX_WORKERS: usize = 8;
 const MIN_PIXELS_PER_WORKER: usize = 32 * 1024;
 const ILLUMINANT: [f32; 3] = [0.950_428_55, 1.0, 1.088_900_3];
@@ -214,14 +217,20 @@ fn compare<const CHANNELS: usize>(
     }
     .min(height);
 
+    let reference_bytes = reference;
+    let candidate_bytes = candidate;
     let reference = reference.as_chunks::<CHANNELS>().0;
     let candidate = candidate.as_chunks::<CHANNELS>().0;
     let mut errors = zeroed(count)?;
-    if reference
-        .iter()
-        .zip(candidate)
-        .all(|(a, b)| a[..3] == b[..3])
-    {
+    let identical = if CHANNELS == 3 {
+        reference_bytes == candidate_bytes
+    } else {
+        reference
+            .iter()
+            .zip(candidate)
+            .all(|(a, b)| a[..3] == b[..3])
+    };
+    if identical {
         return Ok(ErrorMap {
             width,
             height,
@@ -243,11 +252,13 @@ fn compare<const CHANNELS: usize>(
             ])
         };
         for ((dst, a), b) in row.iter_mut().zip(reference).zip(candidate) {
-            *dst = [convert(a), convert(b)];
+            let first = convert(a);
+            let second = if a[..3] == b[..3] { first } else { convert(b) };
+            *dst = [first, second];
         }
     })?;
     color_difference(width, height, &images, &mut errors, ppd, workers)?;
-    feature_difference(width, height, &images, &mut errors, ppd, workers)?;
+    feature_difference(width, height, &mut images, &mut errors, ppd, workers)?;
     Ok(ErrorMap {
         width,
         height,
@@ -263,13 +274,14 @@ fn color_difference(
     ppd: f32,
     workers: usize,
 ) -> Result<(), Error> {
-    let spatial = spatial_filter(ppd)?;
+    let mut weights = [[0.0; 4]; MAX_FILTER_TAPS];
+    let spatial = spatial_filter(ppd, &mut weights);
     let mut horizontal = zeroed::<[[f32; 4]; 2]>(images.len())?;
     for_each_row_mut(&mut horizontal, width, workers, |y, row| {
         convolve_horizontal(
             &images[y * width..][..width],
             row,
-            &spatial,
+            spatial,
             |value, pixel, weight| {
                 for (value, pixel) in value.iter_mut().zip(pixel) {
                     value[0] += weight[0] * pixel[0];
@@ -289,7 +301,7 @@ fn color_difference(
             height,
             y,
             row,
-            &spatial,
+            spatial,
             |value, pixel, weight| {
                 for (value, pixel) in value.iter_mut().zip(pixel) {
                     for channel in 0..4 {
@@ -314,21 +326,27 @@ fn color_difference(
 fn feature_difference(
     width: usize,
     height: usize,
-    images: &[[[f32; 3]; 2]],
+    images: &mut [[[f32; 3]; 2]],
     errors: &mut [f32],
     ppd: f32,
     workers: usize,
 ) -> Result<(), Error> {
-    let feature = feature_filter(ppd)?;
+    let mut weights = [[0.0; 3]; MAX_FILTER_TAPS];
+    let feature = feature_filter(ppd, &mut weights);
+    // Normalize luminance once per pixel before accumulating feature taps.
+    for [reference, candidate] in &mut *images {
+        reference[0] = reference[0] * (1.0 / 116.0) + (16.0 / 116.0);
+        candidate[0] = candidate[0] * (1.0 / 116.0) + (16.0 / 116.0);
+    }
     let mut horizontal = zeroed::<[[f32; 3]; 2]>(images.len())?;
     for_each_row_mut(&mut horizontal, width, workers, |y, row| {
         convolve_horizontal(
             &images[y * width..][..width],
             row,
-            &feature,
+            feature,
             |value, pixel, weight| {
                 for (value, pixel) in value.iter_mut().zip(pixel) {
-                    let luminance = pixel[0] * (1.0 / 116.0) + (16.0 / 116.0);
+                    let luminance = pixel[0];
                     value[0] += weight[1] * luminance;
                     value[1] += weight[2] * luminance;
                     value[2] += weight[0] * luminance;
@@ -342,7 +360,7 @@ fn feature_difference(
             height,
             y,
             row,
-            &feature,
+            feature,
             |value, pixel, weight| {
                 for (value, pixel) in value.iter_mut().zip(pixel) {
                     value[0] += weight[0] * pixel[0];
@@ -417,12 +435,17 @@ fn convolve_vertical<T: Copy, W>(
     const TILE_WIDTH: usize = 128;
     let width = output.len();
     let radius = weights.len() / 2;
+    let mut offsets = [0; MAX_FILTER_TAPS];
+    let offsets = &mut offsets[..weights.len()];
+    for (tap, start) in offsets.iter_mut().enumerate() {
+        *start = edge_coordinate(y, tap, radius, height) * width;
+    }
     for (tile_index, tile) in output.chunks_mut(TILE_WIDTH).enumerate() {
         let x = tile_index * TILE_WIDTH;
         let mut values = [[[0.0_f32; 4]; 2]; TILE_WIDTH];
         let values = &mut values[..tile.len()];
-        for (tap, weight) in weights.iter().enumerate() {
-            let start = edge_coordinate(y, tap, radius, height) * width + x;
+        for (&offset, weight) in offsets.iter().zip(weights) {
+            let start = offset + x;
             for (value, &pixel) in values.iter_mut().zip(&input[start..][..tile.len()]) {
                 accumulate(value, pixel, weight);
             }
@@ -484,17 +507,20 @@ fn edge_coordinate(position: usize, tap: usize, radius: usize, size: usize) -> u
     }
 }
 
-fn srgb_lut() -> [f32; 256] {
-    let mut table = [0.0; 256];
-    for (index, result) in (0_u8..=255).zip(&mut table) {
-        let s = f32::from(index) / 255.0;
-        *result = if s <= 0.040_45 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        };
-    }
-    table
+fn srgb_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0; 256];
+        for (index, result) in (0_u8..=255).zip(&mut table) {
+            let s = f32::from(index) / 255.0;
+            *result = if s <= 0.040_45 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        table
+    })
 }
 
 fn rgb_to_xyz(rgb: [f32; 3]) -> [f32; 3] {
@@ -566,18 +592,22 @@ fn hyab(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 fn max_color_distance() -> f32 {
-    let green = hunt(xyz_to_lab(rgb_to_xyz([0.0, 1.0, 0.0])));
-    let blue = hunt(xyz_to_lab(rgb_to_xyz([0.0, 0.0, 1.0])));
-    hyab(green, blue).powf(0.7)
+    static MAX_DISTANCE: OnceLock<f32> = OnceLock::new();
+    *MAX_DISTANCE.get_or_init(|| {
+        let green = hunt(xyz_to_lab(rgb_to_xyz([0.0, 1.0, 0.0])));
+        let blue = hunt(xyz_to_lab(rgb_to_xyz([0.0, 0.0, 1.0])));
+        hyab(green, blue).powf(0.7)
+    })
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn spatial_filter(ppd: f32) -> Result<Vec<[f32; 4]>, Error> {
+fn spatial_filter(ppd: f32, storage: &mut [[f32; 4]; MAX_FILTER_TAPS]) -> &[[f32; 4]] {
     let radius = filter_radius(3.0 * (0.04 / (2.0 * (PI * PI))).sqrt() * ppd);
-    let mut weights = zeroed(2 * radius + 1)?;
+    let weights = &mut storage[..=2 * radius];
+    let inverse_ppd = 1.0 / ppd;
     let mut sums = [0.0_f32; 4];
     for (tap, weight) in weights.iter_mut().enumerate() {
-        let x = (tap as f32 - radius as f32) * (1.0 / ppd);
+        let x = (tap as f32 - radius as f32) * inverse_ppd;
         let x2 = x * x;
         let gauss = |a: f32, b: f32| a * (PI / b).sqrt() * (-(PI * PI) * x2 / b).exp();
         let gauss_sqrt =
@@ -593,28 +623,31 @@ fn spatial_filter(ppd: f32) -> Result<Vec<[f32; 4]>, Error> {
         }
     }
     let cz_scale = 1.0 / (sums[2] * sums[2] + sums[3] * sums[3]).sqrt();
-    for weight in &mut weights {
-        weight[0] *= 1.0 / sums[0];
-        weight[1] *= 1.0 / sums[1];
-        weight[2] *= cz_scale;
-        weight[3] *= cz_scale;
+    let scales = [1.0 / sums[0], 1.0 / sums[1], cz_scale, cz_scale];
+    for weight in weights.iter_mut() {
+        for (channel, scale) in weight.iter_mut().zip(scales) {
+            *channel *= scale;
+        }
     }
-    Ok(weights)
+    weights
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn feature_filter(ppd: f32) -> Result<Vec<[f32; 3]>, Error> {
+fn feature_filter(ppd: f32, storage: &mut [[f32; 3]; MAX_FILTER_TAPS]) -> &[[f32; 3]] {
     let sigma = 0.5 * 0.082 * ppd;
     let radius = filter_radius(3.0 * sigma);
-    let mut weights = zeroed(2 * radius + 1)?;
+    let weights = &mut storage[..=2 * radius];
+    let sigma_squared = sigma * sigma;
+    let gaussian_denominator = 2.0 * sigma * sigma;
     let mut gaussian_sum = 0.0;
     let mut first = [0.0, 0.0];
     let mut second = [0.0, 0.0];
     for (tap, weight) in weights.iter_mut().enumerate() {
         let x = tap as f32 - radius as f32;
-        let g = (-(x * x) / (2.0 * sigma * sigma)).exp();
+        let square = x * x;
+        let g = (-square / gaussian_denominator).exp();
         let dg = -x * g;
-        let ddg = (x * x / (sigma * sigma) - 1.0) * g;
+        let ddg = (square / sigma_squared - 1.0) * g;
         gaussian_sum += g;
         if dg > 0.0 {
             first[0] += dg;
@@ -628,7 +661,7 @@ fn feature_filter(ppd: f32) -> Result<Vec<[f32; 3]>, Error> {
         }
         *weight = [g, dg, ddg];
     }
-    for weight in &mut weights {
+    for weight in weights.iter_mut() {
         weight[0] /= gaussian_sum;
         weight[1] /= if weight[1] > 0.0 { first[0] } else { first[1] };
         weight[2] /= if weight[2] > 0.0 {
@@ -637,7 +670,7 @@ fn feature_filter(ppd: f32) -> Result<Vec<[f32; 3]>, Error> {
             second[1]
         };
     }
-    Ok(weights)
+    weights
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

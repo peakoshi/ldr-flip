@@ -122,5 +122,5 @@ fn clamp_error(value: f32) -> f32 {
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn magma(value: f32) -> [u8; 3] {
-    MAGMA[(clamp_error(value) * 255.0 + 0.5) as usize]
+    MAGMA[(f64::from(clamp_error(value)) * 255.0 + 0.5) as usize]
 }
