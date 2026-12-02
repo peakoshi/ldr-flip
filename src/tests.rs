@@ -487,6 +487,34 @@ fn tiled_vertical_filter_preserves_clamping_and_tap_order() {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig {
+        rng_seed: proptest::test_runner::RngSeed::Fixed(0x464c_4950),
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn localized_changes_match_full_frame_filtering(
+        (width, height) in ((35_usize..=49), (35_usize..=49)),
+        changes in prop::collection::vec((0_usize..49, 0_usize..49, 0_usize..3), 1..=3),
+        pixels_per_degree in prop::sample::select(vec![super::MIN_PPD, super::DEFAULT_PPD, super::MAX_PPD]),
+    ) {
+        let mut reference = vec![[0; 4]; width * height];
+        for (i, pixel) in (0_u8..=255).cycle().zip(&mut reference) {
+            *pixel = [i, i.wrapping_mul(97), i.wrapping_mul(211), 255];
+        }
+        let mut candidate = reference.clone();
+        for (x, y, channel) in changes {
+            candidate[y % height * width + x % width][channel] ^= 0x80;
+        }
+        candidate[0][3] = 0;
+        let options = CompareOptions { pixels_per_degree, workers: Some(1) };
+        let map = super::compare::<4>(width, height, reference.as_flattened(), candidate.as_flattened(), options)
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let full = super::compare_region(width, 0..width, 0..height, &reference, &candidate, pixels_per_degree, 1)
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+        prop_assert!(map.pixels.iter().zip(full).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
     #[test]
     fn random_pairs_have_finite_bounded_symmetric_errors(
         (width, height, a, b) in (1_usize..=18, 1_usize..=18).prop_flat_map(|(w, h)| {

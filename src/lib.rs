@@ -20,6 +20,7 @@ mod magma;
 mod map;
 
 use std::f32::consts::PI;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 pub use map::{ErrorMap, Summary};
@@ -217,33 +218,104 @@ fn compare<const CHANNELS: usize>(
     }
     .min(height);
 
-    let reference_bytes = reference;
-    let candidate_bytes = candidate;
     let reference = reference.as_chunks::<CHANNELS>().0;
     let candidate = candidate.as_chunks::<CHANNELS>().0;
-    let mut errors = zeroed(count)?;
-    let identical = if CHANNELS == 3 {
-        reference_bytes == candidate_bytes
-    } else {
-        reference
-            .iter()
-            .zip(candidate)
-            .all(|(a, b)| a[..3] == b[..3])
-    };
-    if identical {
+    let Some((columns, rows)) = changed_region(width, height, reference, candidate, ppd) else {
         return Ok(ErrorMap {
             width,
             height,
-            pixels: errors,
+            pixels: zeroed(count)?,
         });
+    };
+    let region_workers = if options.workers.is_none() {
+        workers.min((columns.len() * rows.len() / MIN_PIXELS_PER_WORKER).max(1))
+    } else {
+        workers
+    };
+    let mut errors = compare_region(
+        width,
+        columns.clone(),
+        rows.clone(),
+        reference,
+        candidate,
+        ppd,
+        region_workers,
+    )?;
+    if errors.len() != count {
+        let mut full = zeroed(count)?;
+        for (y, row) in rows.zip(errors.chunks_exact(columns.len())) {
+            full[y * width..][columns.clone()].copy_from_slice(row);
+        }
+        errors = full;
+    }
+    Ok(ErrorMap {
+        width,
+        height,
+        pixels: errors,
+    })
+}
+
+fn changed_region<const CHANNELS: usize>(
+    width: usize,
+    height: usize,
+    reference: &[[u8; CHANNELS]],
+    candidate: &[[u8; CHANNELS]],
+    ppd: f32,
+) -> Option<(Range<usize>, Range<usize>)> {
+    let differs = |(a, b): (&[u8; CHANNELS], &[u8; CHANNELS])| a[..3] != b[..3];
+    let mut columns = width..0;
+    let mut rows = height..0;
+    for (y, (a, b)) in reference
+        .chunks_exact(width)
+        .zip(candidate.chunks_exact(width))
+        .enumerate()
+    {
+        if a == b {
+            continue;
+        }
+        let mut pairs = a.iter().zip(b);
+        if let Some(left) = pairs.position(differs) {
+            let right = pairs
+                .rposition(differs)
+                .map_or(left + 1, |last| left + 2 + last);
+            columns.start = columns.start.min(left);
+            columns.end = columns.end.max(right);
+            rows.start = rows.start.min(y);
+            rows.end = y + 1;
+        }
+    }
+    if rows.is_empty() {
+        return None;
     }
 
+    // The spatial filter is wider than the feature filter. One radius covers
+    // affected pixels; another supplies their original convolution inputs.
+    let context = 2 * spatial_radius(ppd);
+    let expand = |range: Range<usize>, limit| {
+        range.start.saturating_sub(context)..(range.end + context).min(limit)
+    };
+    Some((expand(columns, width), expand(rows, height)))
+}
+
+fn compare_region<const CHANNELS: usize>(
+    stride: usize,
+    columns: Range<usize>,
+    rows: Range<usize>,
+    reference: &[[u8; CHANNELS]],
+    candidate: &[[u8; CHANNELS]],
+    ppd: f32,
+    workers: usize,
+) -> Result<Vec<f32>, Error> {
+    let width = columns.len();
+    let height = rows.len();
+    let count = width * height;
+    let mut errors = zeroed(count)?;
     let lut = srgb_lut();
     let mut images = zeroed::<[[f32; 3]; 2]>(count)?;
     for_each_row_mut(&mut images, width, workers, |y, row| {
-        let start = y * width;
-        let reference = &reference[start..][..width];
-        let candidate = &candidate[start..][..width];
+        let start = (rows.start + y) * stride;
+        let reference = &reference[start..][columns.clone()];
+        let candidate = &candidate[start..][columns.clone()];
         let convert = |pixel: &[u8; CHANNELS]| {
             rgb_to_ycxcz([
                 lut[usize::from(pixel[0])],
@@ -259,11 +331,7 @@ fn compare<const CHANNELS: usize>(
     })?;
     color_difference(width, height, &images, &mut errors, ppd, workers)?;
     feature_difference(width, height, &mut images, &mut errors, ppd, workers)?;
-    Ok(ErrorMap {
-        width,
-        height,
-        pixels: errors,
-    })
+    Ok(errors)
 }
 
 fn color_difference(
@@ -602,7 +670,7 @@ fn max_color_distance() -> f32 {
 
 #[allow(clippy::cast_precision_loss)]
 fn spatial_filter(ppd: f32, storage: &mut [[f32; 4]; MAX_FILTER_TAPS]) -> &[[f32; 4]] {
-    let radius = filter_radius(3.0 * (0.04 / (2.0 * (PI * PI))).sqrt() * ppd);
+    let radius = spatial_radius(ppd);
     let weights = &mut storage[..=2 * radius];
     let inverse_ppd = 1.0 / ppd;
     let mut sums = [0.0_f32; 4];
@@ -630,6 +698,10 @@ fn spatial_filter(ppd: f32, storage: &mut [[f32; 4]; MAX_FILTER_TAPS]) -> &[[f32
         }
     }
     weights
+}
+
+fn spatial_radius(ppd: f32) -> usize {
+    filter_radius(3.0 * (0.04 / (2.0 * (PI * PI))).sqrt() * ppd)
 }
 
 #[allow(clippy::cast_precision_loss)]
