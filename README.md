@@ -4,9 +4,28 @@
 [![docs.rs](https://img.shields.io/docsrs/ldr-flip)](https://docs.rs/ldr-flip)
 [![CI](https://github.com/peakoshi/ldr-flip/actions/workflows/ci.yml/badge.svg)](https://github.com/peakoshi/ldr-flip/actions/workflows/ci.yml)
 
-A pure Rust implementation of NVIDIA's LDR FLIP perceptual image metric. It
-returns one error in `0.0..=1.0` per pixel, with zero indicating no difference.
-The crate forbids unsafe code and has no runtime dependencies.
+Pure Rust port of [NVIDIA FLIP] (LDR) for perceptual image comparison in automated visual tests. It returns one error value in `0.0..=1.0` per pixel (`0.0` means identical), forbids unsafe code, and has zero runtime dependencies.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/flip-demo-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/flip-demo-light.png">
+  <img alt="Reference frame, candidate frame with missing shadow and 2px line shift, and LDR FLIP Magma heatmap" src="docs/flip-demo-light.png" width="100%">
+</picture>
+
+## Visual demo
+
+Generate the synthetic card scene above (with a missing elevation shadow and a 2px shifted accent rule), compare the reference against itself (unchanged control) and against the modified candidate, and write `reference.ppm`, `candidate.ppm`, and `heatmap.ppm`:
+
+```sh
+cargo run --example scene_diff -- out
+```
+
+```text
+Unchanged control: mean 0.0000, max 0.0000
+Missing shadow + 2px line shift: mean 0.0278, weighted median 0.3374, p95 0.2799
+```
+
+For a minimal 64 x 64 synthetic square, run `cargo run --example heatmap_ppm -- heatmap.ppm`.
 
 ## Usage
 
@@ -32,27 +51,16 @@ fn main() -> Result<(), ldr_flip::Error> {
 }
 ```
 
-Pass equally sized, tightly packed sRGB buffers. `compare_rgba8` ignores alpha.
-Use `compare_rgb8` for three-byte pixels. Both default to about 67 pixels per
-degree. The `_with` variants take `CompareOptions` for 2 to 512 pixels per
-degree and an optional worker count. Output is bit-exact across worker counts.
-The maximum image area is 4096 × 2160 pixels.
-
-Run `cargo run --example heatmap_ppm -- heatmap.ppm` to write a Magma heatmap
-as a binary PPM image.
+Pass equally sized, tightly packed sRGB buffers. **`compare_rgba8` ignores alpha**; composite transparent UI captures onto the same opaque background before comparing. Use `compare_rgb8` for three-byte pixels. Both default to about 67 pixels per degree. The `_with` variants take `CompareOptions` to tune viewing geometry from 2 to 512 pixels per degree and set an optional worker count. Output is bit-exact across worker counts. The maximum image area is 4096 x 2160 pixels.
 
 ## Benchmark
 
-Run `cargo bench --bench flip` to measure a 1920 × 1080 RGBA8 pair with
-sparse changes on a textured background.
+Run `cargo bench --bench flip` to measure a 1920 x 1080 RGBA8 pair with sparse changes on a textured background.
 
-On Linux x86-64 with Rust 1.100.0 and eight workers, five Criterion runs gave
-a median of 79.226 ms (26.173 Mpx/s).
+On Linux x86-64 with Rust 1.100.0 and eight workers, five Criterion runs gave a median of 79.226 ms (26.173 Mpx/s).
 
 ## License
 
-BSD 3-Clause. The algorithm and Magma palette follow [NVIDIA FLIP] at
-revision `d3ab02a4425eb167d8a4021b382a2bafc6e6c838`. See `LICENSE` and
-`LICENSE-FLIP` for the copyright notices.
+BSD 3-Clause. The algorithm and Magma palette follow [NVIDIA FLIP] at revision `d3ab02a4425eb167d8a4021b382a2bafc6e6c838`. See `LICENSE` and `LICENSE-FLIP` for the copyright notices.
 
 [NVIDIA FLIP]: https://github.com/NVlabs/FLIP/tree/d3ab02a4425eb167d8a4021b382a2bafc6e6c838
