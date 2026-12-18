@@ -7,9 +7,9 @@
 Pure Rust port of [NVIDIA FLIP] (LDR) for perceptual image comparison in automated visual tests. It returns one error value in `0.0..=1.0` per pixel (`0.0` means identical), forbids unsafe code, and has zero runtime dependencies.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/flip-demo-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/flip-demo-light.png">
-  <img alt="Reference frame, candidate frame with missing shadow and 2px line shift, and LDR FLIP Magma heatmap" src="docs/flip-demo-light.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/peakoshi/ldr-flip/main/docs/flip-demo-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/peakoshi/ldr-flip/main/docs/flip-demo-light.png">
+  <img alt="Reference frame, candidate frame with missing shadow and 2px line shift, and LDR FLIP Magma heatmap" src="https://raw.githubusercontent.com/peakoshi/ldr-flip/main/docs/flip-demo-light.png" width="100%">
 </picture>
 
 ## Visual demo
